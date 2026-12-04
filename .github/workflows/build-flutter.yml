@@ -1,0 +1,379 @@
+name: Build APK (Flutter / Gradle Auto)
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobId:
+        description: 'Job ID from Bot'
+        required: true
+      userId:
+        description: 'User ID'
+        required: true
+      payload:
+        description: 'Build Payload (JSON)'
+        required: true
+      build_type:
+        description: 'release / debug'
+        required: false
+        default: 'release'
+
+concurrency:
+  group: build-${{ github.event.inputs.jobId }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GRADLE_OPTS: >-
+        -Dorg.gradle.daemon=false
+        -Dorg.gradle.parallel=true
+        -Dorg.gradle.caching=true
+        -Dorg.gradle.configureondemand=true
+        -Dorg.gradle.workers.max=4
+        -Dorg.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g
+
+    steps:
+      - name: Parse payload
+        run: |
+          set -euo pipefail
+          echo '${{ github.event.inputs.payload }}' > payload.json
+          cat payload.json
+          ZIP_URL=$(jq -r '.zipAssetUrl // .url // empty' payload.json)
+          if [ -z "$ZIP_URL" ]; then
+            echo "::error::Tidak ada zipAssetUrl / url di payload"
+            exit 1
+          fi
+          echo "ZIP_URL=$ZIP_URL" >> "$GITHUB_ENV"
+
+      - name: Download & extract ZIP
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          rm -rf project_raw project.zip
+          mkdir -p project_raw
+
+          if [[ "$ZIP_URL" == *"api.github.com"* ]]; then
+            curl -fL --retry 3 --retry-delay 5 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/octet-stream" \
+              -o project.zip "$ZIP_URL"
+          else
+            curl -fL --retry 3 --retry-delay 5 -o project.zip "$ZIP_URL"
+          fi
+
+          ls -lh project.zip
+          unzip -q project.zip -d project_raw || {
+            echo "::warning::unzip exit non-zero, coba lanjut dengan isi apa adanya"
+          }
+
+          echo "=== Struktur root project_raw ==="
+          find project_raw -maxdepth 3 -type d | head -50
+          echo ""
+          echo "=== File kunci ==="
+          find project_raw -maxdepth 6 -type f \
+            \( -name "gradlew" -o -name "pubspec.yaml" \
+               -o -name "settings.gradle" -o -name "settings.gradle.kts" \
+               -o -name "build.gradle" -o -name "build.gradle.kts" \) \
+            -not -path "*/build/*" | head -30
+
+      - name: Detect project type
+        id: detect
+        run: |
+          set -euo pipefail
+          PUBSPEC=$(find project_raw -type f -name pubspec.yaml \
+                    -not -path "*/build/*" -not -path "*/.dart_tool/*" | head -n 1)
+          GRADLEW=$(find project_raw -type f -name gradlew \
+                    -not -path "*/build/*" | head -n 1)
+          SETTINGS=$(find project_raw -type f \
+                    \( -name "settings.gradle" -o -name "settings.gradle.kts" \) \
+                    -not -path "*/build/*" | head -n 1)
+
+          echo "pubspec : ${PUBSPEC:-<none>}"
+          echo "gradlew : ${GRADLEW:-<none>}"
+          echo "settings: ${SETTINGS:-<none>}"
+
+          if [ -n "$PUBSPEC" ]; then
+            DIR=$(dirname "$PUBSPEC")
+            echo "type=flutter" >> "$GITHUB_OUTPUT"
+            echo "dir=$DIR"     >> "$GITHUB_OUTPUT"
+            echo "✅ Flutter project → $DIR"
+          elif [ -n "$GRADLEW" ]; then
+            DIR=$(dirname "$GRADLEW")
+            echo "type=gradle"  >> "$GITHUB_OUTPUT"
+            echo "dir=$DIR"     >> "$GITHUB_OUTPUT"
+            echo "✅ Native Gradle project → $DIR"
+          elif [ -n "$SETTINGS" ]; then
+            DIR=$(dirname "$SETTINGS")
+            echo "type=gradle"  >> "$GITHUB_OUTPUT"
+            echo "dir=$DIR"     >> "$GITHUB_OUTPUT"
+            echo "✅ Gradle project (no wrapper) → $DIR"
+          else
+            echo "::error::Project tidak dikenali (bukan Flutter / bukan Gradle)."
+            find project_raw -maxdepth 3
+            exit 1
+          fi
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter
+        if: steps.detect.outputs.type == 'flutter'
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.38.0'
+          channel: stable
+          cache: true
+
+      - name: Cache pub packages
+        if: steps.detect.outputs.type == 'flutter'
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: pub-${{ runner.os }}-${{ hashFiles('project_raw/**/pubspec.lock') }}
+          restore-keys: pub-${{ runner.os }}-
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('project_raw/**/*.gradle*', 'project_raw/**/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Tune gradle.properties
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.detect.outputs.type }}" = "flutter" ]; then
+            GP="${{ steps.detect.outputs.dir }}/android/gradle.properties"
+          else
+            GP="${{ steps.detect.outputs.dir }}/gradle.properties"
+          fi
+          mkdir -p "$(dirname "$GP")"
+          touch "$GP"
+          sed -i '/org.gradle.jvmargs/d;/org.gradle.parallel/d;/org.gradle.caching/d;/org.gradle.daemon/d;/org.gradle.configureondemand/d;/org.gradle.workers.max/d;/android.nonTransitiveRClass/d' "$GP" || true
+          {
+            echo ""
+            echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g -XX:ReservedCodeCacheSize=512m"
+            echo "org.gradle.parallel=true"
+            echo "org.gradle.caching=true"
+            echo "org.gradle.daemon=false"
+            echo "org.gradle.configureondemand=true"
+            echo "org.gradle.workers.max=4"
+            echo "android.useAndroidX=true"
+            echo "android.enableJetifier=true"
+            echo "android.nonTransitiveRClass=false"
+          } >> "$GP"
+
+      - name: Sanitize Android resources (AAPT2 preflight)
+        if: steps.detect.outputs.type == 'flutter'
+        run: |
+          set +e
+          RES="${{ steps.detect.outputs.dir }}/android/app/src/main/res"
+          if [ ! -d "$RES" ]; then
+            echo "res folder tidak ada, skip sanitize"
+            exit 0
+          fi
+
+          echo "=== Rename resource ilegal (huruf kapital/spasi) ==="
+          find "$RES" -type f | while read -r f; do
+            dir=$(dirname "$f"); base=$(basename "$f")
+            if echo "$base" | grep -qE '[A-Z ]|[^A-Za-z0-9._-]'; then
+              new=$(echo "$base" | tr 'A-Z' 'a-z' | tr ' ' '_' | tr -cd 'a-z0-9._-')
+              if [ "$base" != "$new" ] && [ ! -f "$dir/$new" ]; then
+                mv "$f" "$dir/$new" 2>/dev/null && echo "renamed: $base → $new"
+              fi
+            fi
+          done
+
+          echo ""
+          echo "=== Cek XML malformed ==="
+          if command -v xmllint >/dev/null 2>&1; then
+            find "$RES" -name "*.xml" -type f | while read -r f; do
+              xmllint --noout "$f" 2>&1 | sed "s|^|$f: |"
+            done
+          else
+            echo "xmllint tidak ada, skip cek XML"
+          fi
+
+          echo ""
+          echo "=== Duplikat nama resource ==="
+          find "$RES" -type f \( -name "*.xml" -o -name "*.png" -o -name "*.webp" \) \
+            | sed 's|.*/||' | sort | uniq -d || true
+
+          echo ""
+          echo "=== Fix common string resource issues ==="
+          find "$RES" -name "*.xml" -type f | while read -r f; do
+            # aman: escape & mentah jadi &amp; kalau belum di-escape
+            sed -i 's/&\([^a-zA-Z#]\)/\&amp;\1/g' "$f" 2>/dev/null || true
+          done
+
+          exit 0
+
+      - name: Build Flutter APK
+        if: steps.detect.outputs.type == 'flutter'
+        working-directory: ${{ steps.detect.outputs.dir }}
+        run: |
+          set +e
+          flutter config --no-analytics >/dev/null 2>&1 || true
+          flutter pub get >/dev/null 2>&1 || {
+            echo "::warning::flutter pub get gagal pertama, coba lagi dengan verbose"
+            flutter pub get
+          }
+          BT="${{ github.event.inputs.build_type }}"
+          [ -z "$BT" ] && BT=release
+          flutter build apk --$BT \
+            --target-platform=android-arm64 \
+            --no-tree-shake-icons \
+            --no-pub 2>&1 | tee build.log
+          RC=${PIPESTATUS[0]}
+
+          if [ "$RC" -ne 0 ]; then
+            echo "::warning::Build release gagal (rc=$RC). Cek AAPT2/XML di bawah:"
+            grep -iE "aapt2|android resource|error:|failed" build.log | head -40 || true
+            exit "$RC"
+          fi
+          echo "::notice::Flutter build sukses"
+
+      - name: Build Native APK
+        if: steps.detect.outputs.type == 'gradle'
+        working-directory: ${{ steps.detect.outputs.dir }}
+        run: |
+          set +e
+          BT="${{ github.event.inputs.build_type }}"
+          [ -z "$BT" ] && BT=release
+          if [ "$BT" = "debug" ]; then TASK="assembleDebug"; else TASK="assembleRelease"; fi
+
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            CMD="./gradlew"
+            echo "✅ Pakai gradle wrapper"
+          else
+            echo "⚠️ gradlew tidak ada, coba gradle system"
+            if command -v gradle >/dev/null 2>&1; then
+              CMD="gradle"
+            else
+              echo "::error::gradle tidak ada, install dulu"
+              exit 1
+            fi
+          fi
+
+          echo "Running: $CMD $TASK"
+          $CMD "$TASK" \
+            --parallel --build-cache \
+            -Pandroid.injected.build.abi=arm64-v8a 2>&1 | tee build.log
+          RC=${PIPESTATUS[0]}
+
+          if [ "$RC" -ne 0 ]; then
+            echo "::warning::Build gagal (rc=$RC). Error singkat:"
+            grep -iE "aapt2|error:|failed|FAILURE" build.log | head -40 || true
+            exit "$RC"
+          fi
+          echo "::notice::Native build sukses"
+
+      - name: Debug - scan all APK
+        if: failure()
+        run: |
+          echo "=== SEMUA APK di project_raw ==="
+          find project_raw -type f -name "*.apk" -exec ls -lh {} \; 2>/dev/null || echo "TIDAK ADA APK"
+          echo ""
+          echo "=== Tree project_raw/app/build/outputs ==="
+          find project_raw -type d -name "outputs" -exec find {} -maxdepth 3 -type d \; 2>/dev/null || true
+          echo ""
+          echo "=== File di outputs ==="
+          find project_raw -type d -name "outputs" -exec find {} -type f \; 2>/dev/null || true
+
+      - name: Locate APK
+        id: locate
+        run: |
+          set +e
+          APK=""
+          BASE="${{ steps.detect.outputs.dir }}"
+
+          # 1. Coba dari build.log Flutter
+          if [ "${{ steps.detect.outputs.type }}" = "flutter" ]; then
+            LOG="$BASE/build.log"
+            if [ -f "$LOG" ]; then
+              REL=$(grep -oE 'Built [^ ]+\.apk' "$LOG" | tail -n1 | sed -E 's/^Built //')
+              if [ -n "$REL" ]; then
+                CAND="$BASE/$REL"
+                [ -f "$CAND" ] && APK="$CAND" && echo "✅ APK dari build.log: $APK"
+              fi
+            fi
+          fi
+
+          # 2. Fallback: scan flutter-build
+          if [ -z "$APK" ]; then
+            APK=$(find project_raw -type f -name "*.apk" \
+                  -path "*/flutter-build/*" 2>/dev/null | head -n 1)
+            [ -n "$APK" ] && echo "✅ APK dari flutter-build: $APK"
+          fi
+
+          # 3. Fallback: scan outputs
+          if [ -z "$APK" ]; then
+            APK=$(find project_raw -type f -name "*.apk" \
+                  -path "*/outputs/*" \
+                  -not -path "*/intermediates/*" \
+                  -not -path "*/tmp/*" 2>/dev/null | head -n 1)
+            [ -n "$APK" ] && echo "✅ APK dari outputs: $APK"
+          fi
+
+          # 4. Fallback: scan semua
+          if [ -z "$APK" ]; then
+            APK=$(find project_raw -type f -name "*.apk" \
+                  -not -path "*/intermediates/*" \
+                  -not -path "*/tmp/*" \
+                  -not -path "*/.gradle/*" 2>/dev/null | head -n 1)
+            [ -n "$APK" ] && echo "✅ APK dari full scan: $APK"
+          fi
+
+          # 5. Fallback final: scan seluruh runner
+          if [ -z "$APK" ]; then
+            APK=$(find /home /tmp /workspace -type f -name "*.apk" 2>/dev/null \
+                  | grep -v "/proc/" | head -n 1)
+            [ -n "$APK" ] && echo "✅ APK dari runner global scan: $APK"
+          fi
+
+          if [ -z "$APK" ]; then
+            echo "::error::APK tidak ditemukan setelah semua strategy."
+            echo "=== 100 baris terakhir build.log ==="
+            tail -100 "$BASE/build.log" 2>/dev/null || echo "(build.log tidak ada)"
+            exit 1
+          fi
+
+          APK_SIZE=$(stat -c%s "$APK" 2>/dev/null || echo "0")
+          echo "📦 Size: $APK_SIZE bytes"
+          if [ "$APK_SIZE" -lt 1000 ]; then
+            echo "::error::APK terlalu kecil ($APK_SIZE bytes), kemungkinan corrupt."
+            exit 1
+          fi
+
+          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
+          echo "APK_DIR=$(dirname "$APK")" >> "$GITHUB_ENV"
+
+      - name: Upload artifact
+        if: env.APK_PATH != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ github.event.inputs.jobId }}
+          path: ${{ env.APK_PATH }}
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.event.inputs.jobId }}
+          path: |
+            ${{ steps.detect.outputs.dir }}/build.log
+            ${{ steps.detect.outputs.dir }}/android/build.log
+          if-no-files-found: ignore
+          retention-days: 1
